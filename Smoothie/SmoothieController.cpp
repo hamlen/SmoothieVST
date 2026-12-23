@@ -5,6 +5,7 @@
 #include "Smoothie.h"
 #include "SmoothieController.h"
 #include <string>
+#include <cmath>
 #include <pluginterfaces/base/ustring.h>
 
 SmoothnessParam::SmoothnessParam(void)
@@ -24,13 +25,13 @@ SmoothnessParam::SmoothnessParam(const TChar* title, ParamID tag, UnitID unit_id
 	RangeParameter(title, tag, nullptr, 0., std::numeric_limits<double>::infinity(), secs_per_half_slowness, 0, ParameterInfo::kCanAutomate, unit_id)
 {
 	precision = 2;
-	info.defaultNormalizedValue = 0.5;
+	valueNormalized = info.defaultNormalizedValue = toNormalized(secs_per_half_slowness);
 	LOG("SmoothnessParam constructor called and exited.\n");
 }
 
 ParamValue SmoothnessParam::toPlain(ParamValue normValue) const
 {
-	if (normValue <= 0.0)
+	if (!(normValue > 0.0)) // catches NaN
 		return 0.0;
 	else if (normValue >= 1.0)
 		return std::numeric_limits<double>::infinity();
@@ -40,15 +41,17 @@ ParamValue SmoothnessParam::toPlain(ParamValue normValue) const
 
 ParamValue SmoothnessParam::toNormalized(ParamValue plainValue) const
 {
-	if (plainValue <= 0)
+	if (!(plainValue > 0.0)) // catches NaN
 		return 0.0;
+	else if (std::isinf(plainValue))
+		return 1.0;
 	else
 		return plainValue / (plainValue + secs_per_half_slowness);
 }
 
 void SmoothnessParam::toString(ParamValue normValue, String128 string) const
 {
-	if (normValue <= 0.0)
+	if (!(normValue > 0.0)) // catches NaN
 	{
 		string[0] = '0';
 		string[1] = 0;
@@ -88,34 +91,34 @@ void SmoothnessParam::toString(ParamValue normValue, String128 string) const
 
 bool SmoothnessParam::fromString(const TChar* string, ParamValue& normValue) const
 {
-	ParamValue plainValue;
-
 	if ((string[0] == u'\u221E') && (string[1] == 0))
 	{
 		normValue = 1.0;
 		return true;
 	}
-	else if (RangeParameter::fromString(string, plainValue))
-	{
-		const TChar* suffix = string;
-		while (*suffix) ++suffix;
-		if (suffix > string)
-		{
-			switch (*(--suffix))
-			{
-			case u'h':
-				plainValue *= 60.0 * 60.0;
-				break;
-			case u'm':
-				plainValue *= 60.0;
-				break;
-			}
-		}
-		normValue = toNormalized(plainValue);
-		return true;
-	}
-	else
+
+	// Parse here: RangeParameter::fromString returns an already-normalized value.
+	UString wrapper(const_cast<TChar*>(string), (int32)std::char_traits<char16_t>::length(string));
+	ParamValue plainValue = std::nan("");
+	if (!wrapper.scanFloat(plainValue) || std::isnan(plainValue))
 		return false;
+
+	const TChar* suffix = string;
+	while (*suffix) ++suffix;
+	if (suffix > string)
+	{
+		switch (*(--suffix))
+		{
+		case u'h':
+			plainValue *= 60.0 * 60.0;
+			break;
+		case u'm':
+			plainValue *= 60.0;
+			break;
+		}
+	}
+	normValue = toNormalized(plainValue);
+	return true;
 }
 
 SmoothieController::SmoothieController(void)
@@ -173,7 +176,7 @@ tresult PLUGIN_API SmoothieController::initialize(FUnknown* context)
 	char16_t* out_index = out_name + std::char_traits<char16_t>::length(out_name);
 	char16_t* s_index = s_name + std::char_traits<char16_t>::length(s_name);
 
-	for (int32 i = 0; i < num_smoothed_params; ++i)
+	for (int32 i = 0; i < (int32)num_smoothed_params; ++i)
 	{
 		uint32_to_str16(unit_index, i + 1);
 		uint32_to_str16(in_index, i + 1);

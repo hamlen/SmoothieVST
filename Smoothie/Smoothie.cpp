@@ -65,26 +65,33 @@ tresult PLUGIN_API Smoothie::setIoMode(IoMode mode)
 tresult PLUGIN_API Smoothie::setProcessing(TBool state)
 {
 	LOG("Smoothie::setProcessing called and exited.\n");
-	initial_points_sent = false;
+	initial_points_sent = initial_cc_sent = false;
 	return kResultOk;
+}
+
+static inline ParamValue constrain(ParamValue v, ParamValue fallback)
+{
+	if (std::isnan(v)) return fallback;
+	return (v < 0.) ? 0. : (v > 1.) ? 1. : v;
 }
 
 tresult PLUGIN_API Smoothie::setState(IBStream* state)
 {
 	LOG("Smoothie::setState called.\n");
+	if (!state) return kResultFalse;
 
 	IBStreamer streamer(state, kLittleEndian);
-	for (int32 i = 0; i < num_smoothed_params; ++i)
+	for (ParamID i = 0; i < num_smoothed_params; ++i)
 	{
 		double vals[NumParamOffsets];
 		if (!streamer.readDoubleArray(vals, NumParamOffsets))
 		{
-			LOG("Smoothie::setState stopped early with %dx3 records read.\n", i);
+			LOG("Smoothie::setState stopped early with %ux3 records read.\n", i);
 			return kResultOk;
 		}
-		values[i].in = vals[0];
-		values[i].out = vals[1];
-		values[i].slowness = vals[2];
+		values[i].in = constrain(vals[0], 0.);
+		values[i].out = constrain(vals[1], 0.);
+		values[i].slowness = constrain(vals[2], 0.5);
 	}
 
 	LOG("Smoothie::setState exited successfully.\n");
@@ -96,7 +103,7 @@ tresult PLUGIN_API Smoothie::getState(IBStream* state)
 	LOG("Smoothie::getState called.\n");
 
 	IBStreamer streamer(state, kLittleEndian);
-	for (int32 i = 0; i < num_smoothed_params; ++i)
+	for (ParamID i = 0; i < num_smoothed_params; ++i)
 	{
 		if (!streamer.writeDoubleArray((ParamValue*)&values[i], NumParamOffsets))
 		{
@@ -147,8 +154,6 @@ static inline bool roughly_equal(ParamValue x, ParamValue y)
 	return (-small_double <= diff) && (diff <= small_double);
 }
 
-#define CONSTRAIN(var) if ((var) < 0.) (var) = 0.; else if ((var) > 1.) (var) = 1.
-
 static void output_initial_point(IParameterChanges* out_changes, ParamID id, ParamValue y)
 {
 	int32 dummy;
@@ -160,7 +165,7 @@ static void output_initial_point(IParameterChanges* out_changes, ParamID id, Par
 		{
 			int32 offset;
 			ParamValue val;
-			if (q->getPointCount() <= 0 || q->getPoint(0, offset, val) != kResultOk || offset > 0)
+			if (q->getPointCount() <= 0 || q->getPoint(0, offset, val) != kResultOk)
 				q->addPoint(0, y, dummy);
 			return;
 		}
@@ -170,7 +175,7 @@ static void output_initial_point(IParameterChanges* out_changes, ParamID id, Par
 		q->addPoint(0, y, dummy);
 }
 
-void Smoothie::addOutPoint(ProcessData& data, IParamValueQueue*& pqueue, int32 param_set, int32 firstSampleOffset, int32 finalSampleOffset, int8& prevCCval, double finalval)
+void Smoothie::addOutPoint(ProcessData& data, IParamValueQueue*& pqueue, int32 param_set, int32 finalSampleOffset, double finalval)
 {
 	if (data.outputParameterChanges)
 	{
@@ -178,65 +183,13 @@ void Smoothie::addOutPoint(ProcessData& data, IParamValueQueue*& pqueue, int32 p
 		if (!pqueue)
 			pqueue = data.outputParameterChanges->addParameterData(param_set * NumParamOffsets + OutParamOffset, dummy);
 		if (pqueue)
+		{
+			if (!initial_points_sent && (finalSampleOffset > 0) && (pqueue->getPointCount() <= 0))
+				pqueue->addPoint(0, values[param_set].out, dummy);
 			pqueue->addPoint(finalSampleOffset, finalval, dummy);
+		}
 	}
 	values[param_set].out = finalval;
-
-	const int8 firstCCval = prevCCval;
-	int8 finalCCval = std::round(127. * finalval);
-	if (finalCCval < 0) finalCCval = 0; else if (finalCCval > 127) finalCCval = 127;
-
-	if (finalCCval != firstCCval && data.outputEvents)
-	{
-		Event e = {};
-		e.type = e.kLegacyMIDICCOutEvent;
-		e.midiCCOut.controlNumber = cc + param_set;
-
-		if (finalSampleOffset <= firstSampleOffset)
-		{
-			e.sampleOffset = finalSampleOffset;
-			e.midiCCOut.value = prevCCval = finalCCval;
-			data.outputEvents->addEvent(e);
-		}
-		else
-		{
-			const int32 xrange = finalSampleOffset - firstSampleOffset;
-			const int32 yrange = (int32)finalCCval - (int32)firstCCval;
-			const double slope = (double)yrange / (double)xrange;
-
-			if (slope >= 0.5 || slope <= -0.5)
-			{
-				for (int32 i = 1; i <= xrange; ++i)
-				{
-					int32 y = firstCCval + (int32)std::round((double)i * slope);
-					if (y < 0) y = 0; else if (y > 127) y = 127;
-					if (y != prevCCval)
-					{
-						e.sampleOffset = firstSampleOffset + i;
-						e.midiCCOut.value = prevCCval = (int8)y;
-						data.outputEvents->addEvent(e);
-					}
-				}
-			}
-			else
-			{
-				const int8 ysign = (firstCCval <= finalCCval) ? 1 : -1;
-				for (int8 y = firstCCval; y != finalCCval; )
-				{
-					y += ysign;
-					const int32 x = firstSampleOffset + (int32)std::round((double)(y - (int32)firstCCval) / slope);
-					if (x > firstSampleOffset)
-					{
-						e.sampleOffset = (x >= finalSampleOffset) ? finalSampleOffset : x;
-						e.midiCCOut.value = y;
-						data.outputEvents->addEvent(e);
-					}
-				}
-			}
-		}
-	}
-
-	prevCCval = finalCCval;
 }
 
 static ParamValue interpolate(int32 x0, ParamValue y0, int32 x1, ParamValue y1, int32 x)
@@ -255,16 +208,53 @@ static ParamValue interpolate(int32 x0, ParamValue y0, int32 x1, ParamValue y1, 
 	else
 	{
 		ParamValue y = (ParamValue)(x - x0) / (ParamValue)(x1 - x0) * (y1 - y0) + y0;
-		CONSTRAIN(y);
+		y = constrain(y, y0);
 		return y;
 	}
 }
 
+struct CurveCursor
+{
+	IParamValueQueue* q = nullptr;
+	int32 n = 0, i = 0;           // point count; index of next unread point
+	int32 x0 = -1; ParamValue y0 = 0; // left anchor (starts as the block-start value at offset -1)
+	int32 x1 = 0;  ParamValue y1 = 0; // right anchor
+	bool has1 = false;
+
+	void init(IParamValueQueue* _q, ParamValue start_y)
+	{
+		q = _q;
+		n = q ? std::max<int32>(0, q->getPointCount()) : 0;
+		y0 = start_y;
+	}
+
+	double at(int32 t) // t must be non-decreasing across calls
+	{
+		for (;;)
+		{
+			if (!has1)
+			{
+				if (i >= n) break;
+				int32 px = 0;
+				ParamValue py = 0;
+				if (!q || (q->getPoint(i++, px, py) != kResultOk)) { i = n; break; }
+				x1 = (px < x0) ? x0 : px; // tolerate unsorted queues
+				y1 = constrain(py, y0);
+				has1 = true;
+			}
+			if (x1 > t) break;
+			x0 = x1; y0 = y1; has1 = false;
+		}
+		if (!has1) return y0;
+		return interpolate(x0, y0, x1, y1, t);
+	}
+};
+
 tresult PLUGIN_API Smoothie::process(ProcessData& data)
 {
-	if (!data.processContext || data.processContext->sampleRate <= 0. || data.numSamples < 0)
+	if (data.numSamples < 0)
 	{
-		LOG("Smoothie::process aborted due to bad sample rate provided by host.\n");
+		LOG("Smoothie::process aborted due to bad sample count provided by host.\n");
 		return kResultFalse;
 	}
 
@@ -291,10 +281,12 @@ tresult PLUGIN_API Smoothie::process(ProcessData& data)
 		int32 numParamsChanged = data.inputParameterChanges->getParameterCount();
 		for (int32 i = 0; i < numParamsChanged; ++i)
 		{
-			IParamValueQueue* q = data.inputParameterChanges->getParameterData(i);
-			ParamID id = q->getParameterId();
-			if (id < num_smoothed_params * NumParamOffsets)
-				in_queue[id / NumParamOffsets][id % NumParamOffsets] = q;
+			if (IParamValueQueue* q = data.inputParameterChanges->getParameterData(i))
+			{
+				ParamID id = q->getParameterId();
+				if (id < num_smoothed_params * NumParamOffsets)
+					in_queue[id / NumParamOffsets][id % NumParamOffsets] = q;
+			}
 		}
 	}
 
@@ -309,12 +301,20 @@ tresult PLUGIN_API Smoothie::process(ProcessData& data)
 					if (n > 0)
 					{
 						ParamValue* y = (j == InParamOffset) ? &values[i].in : (j == OutParamOffset) ? &values[i].out : &values[i].slowness;
+						ParamValue v = *y;
 						int32 dummy;
-						q->getPoint(n - 1, dummy, *y);
+						q->getPoint(n - 1, dummy, v);
+						*y = constrain(v, *y);
 					}
 				}
 		return kResultOk;
 	}
+
+	double sampleRate = processSetup.sampleRate;
+	if (data.processContext && data.processContext->sampleRate > 0. && std::isfinite(data.processContext->sampleRate))
+		sampleRate = data.processContext->sampleRate;
+	if (!(sampleRate > 0.) || !std::isfinite(sampleRate))
+		return kResultFalse;
 
 	// Organize host-provided outgoing parameter change queues into arrays.
 	IParamValueQueue* out_queue[num_smoothed_params] = {};
@@ -323,11 +323,13 @@ tresult PLUGIN_API Smoothie::process(ProcessData& data)
 		int32 numParamsChanged = data.outputParameterChanges->getParameterCount();
 		for (int32 i = 0; i < numParamsChanged; ++i)
 		{
-			IParamValueQueue* q = data.outputParameterChanges->getParameterData(i);
-			ParamID id = q->getParameterId();
-			ParamID po = id % NumParamOffsets;
-			if (id < num_smoothed_params * NumParamOffsets && po == OutParamOffset)
-				out_queue[id / NumParamOffsets] = q;
+			if (IParamValueQueue* q = data.outputParameterChanges->getParameterData(i))
+			{
+				ParamID id = q->getParameterId();
+				ParamID po = id % NumParamOffsets;
+				if (id < num_smoothed_params * NumParamOffsets && po == OutParamOffset)
+					out_queue[id / NumParamOffsets] = q;
+			}
 		}
 	}
 
@@ -342,10 +344,14 @@ tresult PLUGIN_API Smoothie::process(ProcessData& data)
 	 * where h = secs_per_half_slowness (default=2)
 	 */
 
+	int8 sent_cc[num_smoothed_params];
+	ParamValue start_value[num_smoothed_params];
 	for (ParamID param_set = 0; param_set < num_smoothed_params; ++param_set)
 	{
 		IParamValueQueue* const* const in_q = in_queue[param_set];
 		const ParamValue saved_original_outval = values[param_set].out;
+		start_value[param_set] = saved_original_outval;
+		sent_cc[param_set] = (int8)std::round(127. * saved_original_outval);
 
 		// (in_x0,in_y0)--(in_x1,in_y1) is the last processed segment in InParam's automation curve,
 		// and in_index is the index of the next point in its curve.
@@ -360,9 +366,6 @@ tresult PLUGIN_API Smoothie::process(ProcessData& data)
 		int32 slowness_x = -1;
 		ParamValue slowness = values[param_set].slowness;
 		int32 slowness_index = 0;
-
-		// lastCC is the most recent CC value output for OutParam
-		int8 lastCC = std::round(127. * values[param_set].out);
 
 		// Count the number points in each parameter's incoming automation curve.
 		int32 numPoints[NumParamOffsets] = {};
@@ -386,7 +389,7 @@ tresult PLUGIN_API Smoothie::process(ProcessData& data)
 			{
 				in_q[OutParamOffset]->getPoint(out_index, out_x1, out_y1);
 				if (out_x1 >= data.numSamples) out_x1 = data.numSamples - 1; // should never happen (host served invalid point queue)
-				CONSTRAIN(out_y1);
+				out_y1 = constrain(out_y1, out_y0);
 			}
 			if (out_x1 <= out_x0)
 			{
@@ -398,7 +401,7 @@ tresult PLUGIN_API Smoothie::process(ProcessData& data)
 			{
 				// The received curve for OutParam changed it over interval (out_x0, out_x1],
 				// overriding any smoothing, so output that segment as-received.
-				addOutPoint(data, out_queue[param_set], param_set, out_x0, out_x1, lastCC, out_y1);
+				addOutPoint(data, out_queue[param_set], param_set, out_x1, out_y1);
 				out_x0 = out_x1;
 				out_y0 = out_y1;
 				continue;
@@ -414,7 +417,7 @@ tresult PLUGIN_API Smoothie::process(ProcessData& data)
 				ParamValue out_y2 = out_y1;
 				if (out_index + 1 < numPoints[OutParamOffset])
 					in_q[OutParamOffset]->getPoint(out_index + 1, out_x2, out_y2);
-				CONSTRAIN(out_y2);
+				out_y2 = constrain(out_y2, out_y1);
 				if (!roughly_equal(out_y1, out_y2))
 					break;
 				++out_index;
@@ -442,7 +445,7 @@ tresult PLUGIN_API Smoothie::process(ProcessData& data)
 						if (in_x1 < in_x0) in_x1 = in_x0; // should never happen (host served invalid point queue)
 						else if (in_x1 >= data.numSamples) in_x1 = data.numSamples - 1; // should never happen (host served invalid point queue)
 						++in_index;
-						CONSTRAIN(in_y1);
+						in_y1 = constrain(in_y1, in_y0);
 					}
 					else
 					{
@@ -458,10 +461,11 @@ tresult PLUGIN_API Smoothie::process(ProcessData& data)
 				{
 					if (slowness_index < numPoints[SlownessOffset])
 					{
+						const ParamValue old_slowness = slowness;
 						in_q[SlownessOffset]->getPoint(slowness_index, slowness_x, slowness);
 						++slowness_index;
 						if (slowness_x >= data.numSamples) slowness_x = data.numSamples - 1; // should never happen (host served invalid point queue)
-						CONSTRAIN(slowness);
+						slowness = constrain(slowness, old_slowness);
 					}
 					else
 					{
@@ -482,7 +486,7 @@ tresult PLUGIN_API Smoothie::process(ProcessData& data)
 				// Prepare to output a new OutParam automation curve point at x...
 				// Note:  in_x1 - in_x0 > 0 because in_x0 <= out_x0 < in_x1
 				ParamValue max_slope =
-					(slowness <= 0.) ? 1. : ((1. - slowness) / slowness / secs_per_half_slowness / data.processContext->sampleRate);
+					(slowness <= 0.) ? 1. : ((1. - slowness) / slowness / secs_per_half_slowness / sampleRate);
 				const ParamValue in_slope = (in_y1 - in_y0) / (ParamValue)(in_x1 - in_x0);
 				in_y0 = interpolate(in_x0, in_y0, in_x1, in_y1, out_x0);
 				in_x0 = out_x0;
@@ -497,15 +501,16 @@ tresult PLUGIN_API Smoothie::process(ProcessData& data)
 				if (param_diff > small_double)
 				{
 					out_slope = (in_y0 > out_y0) ? max_slope : -max_slope;
-					const int32 intersection_x = (in_slope == out_slope) ? -1
-						: (out_x0 + (int32)std::round((in_y0 - out_y0) / (out_slope - in_slope)));
-					if (out_x0 < intersection_x && intersection_x < x)
+					const double intersection_x = (in_slope == out_slope) ? -1.
+						: ((double)out_x0 + std::round((in_y0 - out_y0) / (out_slope - in_slope)));
+					if ((double)out_x0 < intersection_x && intersection_x < (double)x)
 					{
-						ParamValue intersection_y = in_y0 + in_slope * (ParamValue)(intersection_x - out_x0);
-						CONSTRAIN(intersection_y);
-						addOutPoint(data, out_queue[param_set], param_set, out_x0, intersection_x, lastCC, intersection_y);
-						out_x0 = in_x0 = intersection_x;
-						out_y0 = in_y0 = intersection_y;
+						const int32 int_x = static_cast<int32>(intersection_x);
+						ParamValue int_y = in_y0 + in_slope * (ParamValue)(int_x - out_x0);
+						int_y = constrain(int_y, in_y0);
+						addOutPoint(data, out_queue[param_set], param_set, int_x, int_y);
+						out_x0 = in_x0 = int_x;
+						out_y0 = in_y0 = int_y;
 						param_diff = 0.;
 					}
 					else
@@ -534,12 +539,12 @@ tresult PLUGIN_API Smoothie::process(ProcessData& data)
 					}
 				}
 
-				CONSTRAIN(y);
+				y = constrain(y, in_y0);
 
 				// Output the computed automation curve point for OutParam (but omit it if it's at the
 				// end of a flat segment of the curve at the end of the buffer, as per the VST3 standard).
 				if (!(x >= data.numSamples - 1 && roughly_equal(out_y0, y)))
-					addOutPoint(data, out_queue[param_set], param_set, out_x0, x, lastCC, y);
+					addOutPoint(data, out_queue[param_set], param_set, x, y);
 
 				// Shift out_x0 forward to the most recently outputted point, and continue until the
 				// end of the non-overridden OutParam segment is reached.
@@ -572,22 +577,56 @@ tresult PLUGIN_API Smoothie::process(ProcessData& data)
 			if (numPoints[SlownessOffset] <= 0)
 				output_initial_point(data.outputParameterChanges, param_set * NumParamOffsets + SlownessOffset, values[param_set].slowness);
 		}
+		if (!initial_cc_sent)
+			sent_cc[param_set] = -1; // force cc to send at least one point
 
 		// Update the stored values of InParam and Slowness for use by the next call to process().
 		if (numPoints[InParamOffset] > 0)
 		{
+			ParamValue v = values[param_set].in;
 			int32 dummy;
-			in_q[InParamOffset]->getPoint(numPoints[InParamOffset] - 1, dummy, values[param_set].in);
+			in_q[InParamOffset]->getPoint(numPoints[InParamOffset] - 1, dummy, v);
+			values[param_set].in = constrain(v, values[param_set].in);
 		}
 		if (numPoints[SlownessOffset] > 0)
 		{
+			ParamValue v = values[param_set].slowness;
 			int32 dummy;
-			in_q[SlownessOffset]->getPoint(numPoints[SlownessOffset] - 1, dummy, values[param_set].slowness);
+			in_q[SlownessOffset]->getPoint(numPoints[SlownessOffset] - 1, dummy, v);
+			values[param_set].slowness = constrain(v, values[param_set].slowness);
 		}
 	}
 
+	// Send legacy midi cc outputs
+	if (data.outputEvents && data.outputParameterChanges)
+	{
+		CurveCursor cur[num_smoothed_params];
+		for (ParamID param_set = 0; param_set < num_smoothed_params; ++param_set)
+			cur[param_set].init(out_queue[param_set], start_value[param_set]);
+		const int64 last = (int64)data.numSamples - 1;
+		const int64 t_delta = std::max<int64>(1, (int64)std::llround(min_secs_per_cc * sampleRate));
+		Event e = {};
+		e.type = e.kLegacyMIDICCOutEvent;
+		for (int64 t = last % t_delta; t <= last; t += t_delta)
+			for (ParamID param_set = 0; param_set < num_smoothed_params; ++param_set)
+			{
+				e.midiCCOut.controlNumber = static_cast<uint8>(cc + param_set);
+				const int8 v = (int8)std::round(127. * cur[param_set].at((int32)t));
+				if (v != sent_cc[param_set])
+				{
+					e.sampleOffset = static_cast<int32>(t);
+					e.midiCCOut.value = v;
+					data.outputEvents->addEvent(e);
+					sent_cc[param_set] = v;
+				}
+			}
+	}
+
 	if (data.outputParameterChanges)
+	{
 		initial_points_sent = true;
+		if (data.outputEvents) initial_cc_sent = true;
+	}
 
 	return kResultOk;
 }

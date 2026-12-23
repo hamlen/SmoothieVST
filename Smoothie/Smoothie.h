@@ -14,8 +14,8 @@ using namespace Steinberg::Vst;
 
 constexpr Steinberg::Vst::ParamID num_smoothed_params = 8;
 constexpr double secs_per_half_slowness = 2;  // seconds to go from 0 to 1 when slowness = .5
+constexpr double min_secs_per_cc = 0.020;     // send cc updates at least this often (20ms default)
 
-// Parameter enumeration
 enum SmoothieParamOffsets : Steinberg::Vst::ParamID
 {
 	InParamOffset = 0,
@@ -25,11 +25,8 @@ enum SmoothieParamOffsets : Steinberg::Vst::ParamID
 };
 
 constexpr uint8 cc = 90;
-#if cc + num_smoothed_params > 127
-#  error "Not enough CC slots for smoothed params."
-#endif
+static_assert(cc + num_smoothed_params <= 127, "Not enough CC slots for smoothed params.");
 
-// Plugin processor GUID - must be unique
 static const FUID SmoothieProcessorUID(0xbe1df3c4, 0x903a464c, 0xbc64cea7, 0xa2059f4f);
 
 typedef struct param_set {
@@ -64,7 +61,8 @@ public:
 protected:
 	ParamSet values[num_smoothed_params];
 	bool initial_points_sent = false;
-	void addOutPoint(ProcessData& data, IParamValueQueue*& pqueue, int32 param_set, int32 firstSampleOffset, int32 finalSampleOffset, int8& prevCCval, double finalval);
+	bool initial_cc_sent = false;
+	void addOutPoint(ProcessData& data, IParamValueQueue*& pqueue, int32 param_set, int32 finalSampleOffset, double finalval);
 };
 
 #ifdef LOGGING

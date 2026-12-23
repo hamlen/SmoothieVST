@@ -195,19 +195,22 @@
   </ItemGroup>
   <ItemGroup>
     <ProjectReference Include="..\..\vstbuild32\pluginterfaces.vcxproj">
-      <Project>{2f2a1355-d7a6-32da-bf8f-0751d852e2c9}</Project>
+      <Project>{4B779A05-FC20-379C-B698-B334FBE14A3C}</Project>
     </ProjectReference>
     <ProjectReference Include="..\..\vstbuild32\sdk.vcxproj">
-      <Project>{0acddd5b-36e7-3c58-93f8-194891fafae7}</Project>
+      <Project>{A4C7F2A6-D754-3D30-90EB-39FD5FBB0F3D}</Project>
     </ProjectReference>
     <ProjectReference Include="..\..\vstbuild\pluginterfaces.vcxproj">
-      <Project>{15e18901-0ab8-3018-8b8c-70104ea9e077}</Project>
+      <Project>{9AB36991-822F-3168-8520-81A556E5ABCF}</Project>
     </ProjectReference>
     <ProjectReference Include="..\..\vstbuild\sdk.vcxproj">
-      <Project>{f095d436-a0dd-3462-a025-4d2d28ff7c16}</Project>
+      <Project>{F5956525-FB38-3292-8C15-CA394F9897C4}</Project>
     </ProjectReference>
   </ItemGroup>
   <Import Project="$(VCTargetsPath)\Microsoft.Cpp.targets" />
   <ImportGroup Label="ExtensionTargets">
   </ImportGroup>
+  <PropertyGroup>
+    <MSBuildWarningsAsMessages>MSB8012</MSBuildWarningsAsMessages>
+  </PropertyGroup>
 </Project>
